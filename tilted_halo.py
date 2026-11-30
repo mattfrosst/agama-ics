@@ -106,11 +106,20 @@ class TiltedHalo:
             X, Y, Z = x0, c * y0 + s * z0, -s * y0 + c * z0
         return X, Y, Z, p, q
 
+    def ellipsoidal_radius(self, x):
+        """m(x): the density is the spherical Dehnen profile evaluated at m, and the ellipsoid m
+        encloses the same volume (and mass) as the sphere r = m."""
+        with np.errstate(over='ignore', invalid='ignore'):
+            X, Y, Z, p, q = self.to_halo_frame(x)
+            return np.sqrt((p * q) ** (2. / 3) * (X ** 2 + (Y / p) ** 2 + (Z / q) ** 2))
+
+    def spherical_profile(self):
+        """The spherical Dehnen density with the same M(<m)."""
+        return agama.Density(type='Dehnen', mass=self.M, scaleRadius=self.a, gamma=self.gamma)
+
     def density(self, x):
         with np.errstate(over='ignore', invalid='ignore'):  # AGAMA probes radii up to ~1e30
-            X, Y, Z, p, q = self.to_halo_frame(x)
-            m = np.sqrt((p * q) ** (2. / 3) * (X ** 2 + (Y / p) ** 2 + (Z / q) ** 2))
-            m = np.maximum(m, 1e-6 * self.a)
+            m = np.maximum(self.ellipsoidal_radius(x), 1e-6 * self.a)
             g = self.gamma
             rho = (3 - g) * self.M / (4 * np.pi) * self.a / (m ** g * (m + self.a) ** (4 - g))
         return np.where(np.isfinite(rho), rho, 0.0)
@@ -306,14 +315,18 @@ def solve_weights(D, K, S, rhs, nY, w0, tol_dens=2e-3, tol_kin=2e-2, reg=2.0, ki
 
 def build_schwarzschild(halo, pot_total, halo_pot=None, norb=50000, n_periods=50, ntraj=500, lmax=6, nr=30,
                         rmin=None, rmax=None, beta=0.0, tol_dens=2e-3, tol_kin=2e-2, reg=2.0,
-                        kinematic=True, chunk=2000, verbose=True):
+                        kinematic=True, chunk=2000, verbose=True, target_density=None, prior_factor=None):
     """Orbit library for the halo in the fixed total potential. Returns a dict with ic, inttime,
     weights (masses of the orbits), prior, the recorded orbit data and fit diagnostics.
-    Default constraint grid: from the radius enclosing ~30 orbits' worth of mass to 30 a."""
+    Default constraint grid: from the radius enclosing ~30 orbits' worth of mass to 30 a.
+    The orbit initial conditions are always drawn from the full halo; target_density (default the
+    halo itself) is the density the weights are fitted to, e.g. the smooth part of a halo with
+    substructure, with prior_factor(x) = target / halo density at the orbit's initial position.
+    Further densities can be fitted on the same library with reweight()."""
     rmin = rmin or max(halo.radius_enclosing(30. / norb), 1e-3 * halo.a)
     rmax = rmax or 30 * halo.a
     tgt = SphHarmTarget(agama.nonuniformGrid(nr, rmin, rmax), lmax=lmax, beta=beta)
-    halo_pot = halo_pot or halo.potential()
+    halo_pot = halo.potential() if halo_pot is None else halo_pot
     t0 = time.time()
     ic, prior = halo_pot.sample(int(norb), potential=pot_total)  # Jeans-like velocities
     norb = len(ic)
@@ -336,13 +349,29 @@ def build_schwarzschild(halo, pot_total, halo_pot=None, norb=50000, n_periods=50
     if verbose:
         print('    orbit library done in %.0f s' % (time.time() - t0))
 
-    w0 = prior.astype(float)
-    rhs = tgt.density_rhs(halo.density_obj)
-    w, u = solve_weights(D, K, S, rhs, tgt.nY, w0, tol_dens=tol_dens, tol_kin=tol_kin, reg=reg,
-                         kinematic=kinematic, verbose=verbose)
-    lib = dict(ic=ic, inttime=T, weights=w, prior=w0, gridr=tgt.gridr, target=tgt, D=D, K=K, S=S, rhs=rhs)
-    lib.update(fit_report(lib, beta=beta, verbose=verbose))
+    lib = dict(ic=ic, inttime=T, prior_halo=prior.astype(float), gridr=tgt.gridr, target=tgt, D=D, K=K, S=S,
+               fit_opts=dict(tol_dens=tol_dens, tol_kin=tol_kin, reg=reg, kinematic=kinematic, beta=beta))
+    w, w0, rhs, rep = reweight(lib, halo.density_obj if target_density is None else target_density, prior_factor, verbose=verbose)
+    lib.update(weights=w, prior=w0, rhs=rhs, **rep)
     return lib
+
+
+def reweight(lib, density, prior_factor=None, verbose=True, maxiter=20000):
+    """Fit a new set of orbit weights on an existing library to `density` (an agama.Density with
+    the same symmetry as the library's potential). prior_factor(x): expected ratio of `density`
+    to the library's halo at the orbit's initial position (sets the prior weights and thus the total
+    mass: the weights sum to ~ the mass of `density`). Returns (weights, prior, rhs, fit report)."""
+    tgt, o = lib['target'], lib['fit_opts']
+    w0 = lib['prior_halo'].copy()
+    if prior_factor is not None:
+        w0 *= prior_factor(lib['ic'][:, :3])
+    w0 = np.maximum(w0, 1e-12 * w0.max())  # keep every orbit available to the fit
+    rhs = tgt.density_rhs(density)
+    w, _ = solve_weights(lib['D'], lib['K'], lib['S'], rhs, tgt.nY, w0, tol_dens=o['tol_dens'],
+                         tol_kin=o['tol_kin'], reg=o['reg'], kinematic=o['kinematic'], verbose=verbose,
+                         maxiter=maxiter)
+    rep = fit_report(dict(lib, weights=w, prior=w0, rhs=rhs), beta=o['beta'], verbose=verbose)
+    return w, w0, rhs, rep
 
 
 def fit_report(lib, beta=0.0, verbose=True):
@@ -391,6 +420,20 @@ def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True):
     xv = np.concatenate((xv, -xv))
     mass = np.full(len(xv), lib['weights'].sum() / len(xv))
     return xv, mass
+
+
+def sample_points(ic, inttime, weights, pot_total, n, rng, chunk=20000):
+    """n independent phase-space points: an orbit drawn with probability ~ weight, then a
+    uniformly random time along it (no mirroring; e.g. subhalo centres)."""
+    idx = rng.choice(len(weights), size=n, p=weights / weights.sum())
+    t = rng.uniform(0, 1, n) * inttime[idx]
+    out = np.empty((n, 6))
+    for s in range(0, n, chunk):
+        e = min(s + chunk, n)
+        _, traj = agama.orbit(potential=pot_total, ic=ic[idx[s:e]], time=t[s:e], trajsize=1,
+                              dtype='float64', separateTime=True, verbose=False)
+        out[s:e] = np.array([tr[-1] for tr in traj])
+    return out
 
 
 # --------------------------------------------------------------------------------------------

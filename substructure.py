@@ -24,6 +24,14 @@ Subhalo population
                     Particles are sampled from its own isotropic DF (isolated equilibrium).
   * particles       equal mass to the smooth-halo particles (avoids mass-segregation heating).
 
+Triaxial / tilted host (tilted_halo.TiltedHalo; radius_fn = its ellipsoidal radius m(x)): the split
+is done on the host's isodensity surfaces,
+    rho_sub(x) = f_max m/(m + r_b) exp(-(m/r_cut)^2) rho_host(x),   rho_smooth = rho_host - rho_sub,
+so the subhalo system has exactly the host's shape and tilt and rho_smooth > 0 everywhere; the
+normalisation uses the host's spherical-equivalent profile (same M(<m)). There is no
+DF for such a system: run_AGAMA_model.py fits rho_smooth and rho_sub with two weight sets on the
+same Schwarzschild orbit library and passes the subhalo centres to sample(centres=...).
+
 Units: Msun, kpc, km/s.
 """
 import numpy as np
@@ -40,8 +48,14 @@ def r200_of_mass(m, H=0.07):
 class SubhaloPopulation:
     def __init__(self, dens_host, M_host, f_sub=0.05, m_min=None, m_max=None, slope=-1.9,
                  r_b=None, r_cut=None, c0=10.0, particle_mass=None, rng=None, nmin_warn=100,
-                 even_npart=False):
+                 even_npart=False, radius_fn=None, dens_profile=None):
+        """radius_fn(x): radius on which the subhalo fraction depends (default spherical r; for a
+        triaxial host its ellipsoidal radius). dens_profile: spherical density with the host's
+        M(<radius) for the normalisation (default dens_host)."""
         self.dens_host = dens_host
+        self.spherical = radius_fn is None
+        self.radius_fn = radius_fn or (lambda x: np.sqrt(np.sum(np.atleast_2d(x) ** 2, axis=1)))
+        self.dens_profile = dens_host if dens_profile is None else dens_profile
         self.M_host = float(M_host)
         self.f_sub = float(f_sub)
         self.mp = float(particle_mass)
@@ -90,25 +104,34 @@ class SubhaloPopulation:
     def _build_densities(self):
         # normalise f_max so that int <rho_sub> dV = M_sub
         r = np.logspace(-3, np.log10(10 * self.r_cut), 4000)
-        rho_h = self.dens_host.density(np.column_stack((r, 0 * r, 0 * r)))
+        rho_h = self.dens_profile.density(np.column_stack((r, 0 * r, 0 * r)))
         integrand = 4 * np.pi * r ** 2 * rho_h * self._shape(r)
         self.f_max = self.M_sub / np.trapezoid(integrand, r)
         if self.f_max >= 1:
             raise ValueError('f_sub=%.3g needs a local subhalo fraction f_max=%.2f >= 1; lower --sub-frac '
                              'or --sub-rb' % (self.f_real, self.f_max))
-        fmax, shape, host = self.f_max, self._shape, self.dens_host
-        grid = dict(gridSizeR=60, rmin=1e-2, rmax=10 * self.r_cut, lmax=0, symmetry='s')
+        fmax, shape, host, rad = self.f_max, self._shape, self.dens_host, self.radius_fn
+
+        def frac(x):  # local subhalo fraction (AGAMA probes radii up to ~1e30: inf/inf -> 0)
+            with np.errstate(over='ignore', invalid='ignore'):
+                return np.nan_to_num(fmax * shape(rad(np.atleast_2d(x))))
 
         def rho_sub(x):
-            rr = np.sqrt(np.sum(np.atleast_2d(x) ** 2, axis=1))
-            return fmax * shape(rr) * host.density(np.atleast_2d(x))
+            x = np.atleast_2d(x)
+            return frac(x) * host.density(x)
 
         def rho_smooth(x):
-            rr = np.sqrt(np.sum(np.atleast_2d(x) ** 2, axis=1))
-            return (1 - fmax * shape(rr)) * host.density(np.atleast_2d(x))
+            x = np.atleast_2d(x)
+            return (1 - frac(x)) * host.density(x)
 
-        self.dens_mean = agama.Density(type='DensitySphericalHarmonic', density=rho_sub, **grid)
-        self.dens_smooth = agama.Density(type='DensitySphericalHarmonic', density=rho_smooth, **grid)
+        self.local_fraction = frac  # at positions x
+        if self.spherical:
+            grid = dict(gridSizeR=60, rmin=1e-2, rmax=10 * self.r_cut, lmax=0, symmetry='s')
+            self.dens_mean = agama.Density(type='DensitySphericalHarmonic', density=rho_sub, **grid)
+            self.dens_smooth = agama.Density(type='DensitySphericalHarmonic', density=rho_smooth, **grid)
+        else:  # point-symmetric callables, like the TiltedHalo density
+            self.dens_mean = agama.Density(rho_sub, symmetry='r')
+            self.dens_smooth = agama.Density(rho_smooth, symmetry='r')
 
     def summary(self):
         return ('%d subhaloes, M_sub=%.4g Msun (f_sub=%.4f; requested %.4f), m=[%.3g, %.3g] Msun, '
@@ -117,17 +140,26 @@ class SubhaloPopulation:
                  self.npart.min(), self.npart.max(), self.f_max, self.r_b, self.r_cut))
 
     # ---- orbits and internal structure ---------------------------------------------------
-    def sample(self, pot, softening=None, quiet=False, rng=None, oversample=2):
+    def sample(self, pot, softening=None, quiet=False, rng=None, oversample=2, centres=None):
         """Sample subhalo centres in total potential `pot` and particles for each subhalo.
+        centres: (nsub, 6) phase-space centres to use instead of the spherical DF (required for a
+        non-spherical host, e.g. drawn from a Schwarzschild orbit library).
         quiet=True: each subhalo's particles are drawn with the action-space quiet start
         (quietstart.quiet_sample, actions in the subhalo's own potential, mirrored about its
         centre). Returns dict with particle arrays and a catalogue."""
         nsub = len(self.mass)
-        dfc = agama.DistributionFunction(type='QuasiSpherical', potential=pot, density=self.dens_mean)
-        centres, _ = agama.GalaxyModel(potential=pot, df=dfc).sample(nsub)
+        if centres is None:
+            if not self.spherical:
+                raise ValueError('a non-spherical subhalo population needs centres=...')
+            dfc = agama.DistributionFunction(type='QuasiSpherical', potential=pot, density=self.dens_mean)
+            centres, _ = agama.GalaxyModel(potential=pot, df=dfc).sample(nsub)
+        centres = np.asarray(centres, dtype=float)
+        if len(centres) != nsub:
+            raise ValueError('need %d subhalo centres, got %d' % (nsub, len(centres)))
         rc = np.linalg.norm(centres[:, :3], axis=1)
-        # enclosed total mass for the Jacobi radius, from the circular velocity of the total potential
-        vc2 = -rc * np.sum(pot.force(centres[:, :3]) * centres[:, :3], axis=1) / rc
+        # enclosed total mass for the Jacobi radius, from the radial force of the total potential
+        # (local, i.e. along the centre's direction, for a non-spherical host)
+        vc2 = -np.sum(pot.force(centres[:, :3]) * centres[:, :3], axis=1)
         Menc = vc2 * rc / G
         r_t = rc * (self.mass / (3 * Menc)) ** (1. / 3)
         cm = self.c0 * (self.mass / 1e12) ** -0.1

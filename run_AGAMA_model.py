@@ -28,6 +28,9 @@ Method (follows AGAMA's py/example_self_consistent_model*.py):
   the disc is made self-consistent in the azimuthally averaged halo, and the halo is a
   Schwarzschild orbit-superposition model in the full (disc + tilted halo) potential; its
   particles are always point-mirrored (the halo text file contains the mirrored particles).
+  Substructure in a triaxial / tilted halo (--sub-frac with --halo-*): the subhaloes follow the
+  host's shape and tilt (rho_sub = f(r) rho_host(x)); the smooth halo and the subhalo centres are
+  two weight sets fitted on the same orbit library, so the mean potential is the full host's.
 
 Units: Msun, kpc, km/s (G = 4.30092e-6 kpc (km/s)^2 / Msun). Output text files are
 in these units; use --mass-unit when writing HDF5 to match Gadget's UnitMass.
@@ -423,8 +426,6 @@ def main():
         if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw
                 or (args.halo_p_out not in (None, 1)) or (args.halo_q_out not in (None, 1)) or args.halo_tilt_out != 0):
             from tilted_halo import TiltedHalo
-            if args.sub_frac > 0:
-                raise ValueError('--sub-frac is not supported with a triaxial / tilted halo')
             hp = {k.lower(): v for k, v in cfg['potHalo'].items()}
             if hp.get('type', '').lower() != 'dehnen':
                 raise ValueError('triaxial / tilted halo needs a type=Dehnen [Potential dark halo]')
@@ -447,15 +448,22 @@ def main():
         sub = None
         if args.sub_frac > 0:
             from substructure import SubhaloPopulation
-            densHost = agama.Density(**cfg['potHalo'])
-            Mhost = densHost.totalMass()
+            if halo is not None:  # subhaloes follow the triaxial / tilted host (orbit-library centres)
+                densHost, Mhost = halo.density_obj, halo.M
+            else:
+                densHost = agama.Density(**cfg['potHalo'])
+                Mhost = densHost.totalMass()
             sub = SubhaloPopulation(densHost, Mhost, f_sub=args.sub_frac, m_min=args.sub_mmin,
                                     m_max=args.sub_mmax, slope=args.sub_slope, r_b=args.sub_rb,
                                     r_cut=args.sub_rcut, c0=args.sub_c0, particle_mass=Mhost / args.nhalo,
-                                    rng=np.random.default_rng(args.seed), even_npart=args.quiet_start)
+                                    rng=np.random.default_rng(args.seed), even_npart=args.quiet_start,
+                                    radius_fn=halo.ellipsoidal_radius if halo is not None else None,
+                                    dens_profile=halo.spherical_profile() if halo is not None else None)
             print('  substructure: ' + sub.summary())
         t0 = time.time()
-        model, dfDisk, dfHalo = build_model(cfg, niter=args.niter, gas=gas, sub=sub,
+        # triaxial / tilted halo: the static (phi-averaged) host already contains the mean subhalo
+        # density, so the disc SCM needs no separate subhalo component
+        model, dfDisk, dfHalo = build_model(cfg, niter=args.niter, gas=gas, sub=sub if halo is None else None,
                                             calibrate=not args.no_calibrate,
                                             halo_static=halo.axisymmetric_density(lmax=args.halo_lmax)
                                             if halo is not None else None)
@@ -522,11 +530,22 @@ def main():
             lib = TH.build_schwarzschild(halo, pot_full, halo_pot=pot_halo, norb=int(args.sch_norb), n_periods=args.sch_periods,
                                          ntraj=args.sch_ntraj, lmax=args.sch_lmax, nr=args.sch_nr,
                                          rmax=args.sch_rmax, beta=args.sch_beta, tol_dens=args.sch_tol,
-                                         tol_kin=args.sch_tol_kin, reg=args.sch_reg, kinematic=not args.sch_no_kin)
+                                         tol_kin=args.sch_tol_kin, reg=args.sch_reg, kinematic=not args.sch_no_kin,
+                                         target_density=sub.dens_smooth if sub is not None else None,
+                                         prior_factor=(lambda x: 1 - sub.local_fraction(x)) if sub is not None else None)
+            extra = {}
+            if sub is not None:
+                # exact smooth mass (host minus the realised subhalo masses), so all DM particles have equal mass
+                lib['weights'] *= (halo.M - sub.M_sub) / lib['weights'].sum()
+                print('  subhalo system: fitting orbit weights to the mean subhalo density on the same library')
+                # only len(sub.mass) centres are drawn from these weights: a looser fit is plenty
+                w_sub, _, _, rep_sub = TH.reweight(lib, sub.dens_mean, sub.local_fraction, maxiter=3000)
+                sub_centres = TH.sample_points(lib['ic'], lib['inttime'], w_sub, pot_full, len(sub.mass), rng)
+                extra = dict(weights_sub=w_sub, err_dens_sub=rep_sub['err_dens'], beta_sub=rep_sub['beta'])
             posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng)
             np.savez(prefix + '_halo_orbits.npz', ic=lib['ic'], inttime=lib['inttime'], weights=lib['weights'],
                      prior=lib['prior'], gridr=lib['gridr'], err_dens=lib['err_dens'], beta=lib['beta'],
-                     params=halo.summary(), argv=' '.join(sys.argv))
+                     params=halo.summary(), argv=' '.join(sys.argv), **extra)
             print('  wrote %s' % (prefix + '_halo_orbits.npz'))
             if args.halo_check:
                 TH.check_equilibrium(pot_full, posvelH, massH, rng=rng,
@@ -560,8 +579,9 @@ def main():
         fsub = fcat = None
         if sub is not None:
             t0 = time.time()
-            S = sub.sample(model.potential, softening=args.softening, quiet=args.quiet_start, rng=rng,
-                           oversample=args.qs_oversample)
+            S = sub.sample(pot_full if halo is not None else model.potential, softening=args.softening,
+                           quiet=args.quiet_start, rng=rng, oversample=args.qs_oversample,
+                           centres=sub_centres if halo is not None else None)
             fsub = os.path.join(args.outdir, 'model_sub_final_%s.txt' % tag)
             np.savetxt(fsub, np.column_stack((S['pos'], S['vel'], S['mass'], S['subid'])),
                        fmt=['%.8g'] * 7 + ['%d'], delimiter='\t',

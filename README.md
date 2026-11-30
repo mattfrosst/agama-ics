@@ -52,7 +52,10 @@ check_ringing.py         look for ringing (vertical breathing, radial oscillatio
   subsample for 2 Gyr in the fixed potential and reports M(<r) and shape/tilt vs time. The orbit
   library is saved as `model_<tag>_halo_orbits.npz` and the full potential as
   `model_<tag>_potential_full.ini`. `--halo-schw` builds a spherical control the same way.
-  Not combinable with `--sub-frac`.
+  With `--sub-frac`, the subhaloes follow the host's shape and tilt (rho_sub(x) = f(m) rho_host(x),
+  the anti-biased f above at the host's ellipsoidal radius m): the smooth halo and the subhalo centres are two weight sets fitted
+  on the same orbit library (centres drawn at random times along their orbits, not mirrored), so the
+  mean potential is exactly the triaxial host's. Subhalo weights are saved as `weights_sub` in the npz.
 * HDF5 output is point-symmetrically mirrored (`write_mirror_particles.py`); masses default to Msun,
   matching gadget4 `UnitMass_in_g = 1.988e33`.
 
@@ -67,6 +70,8 @@ python run_AGAMA_model.py ini/AGAMA_C7p5_MD0p02_Q1p2.ini --quiet-start --ndisk 1
 python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 --hdf5 --tag tilt25
 python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 \
     --halo-r-tilt 15 --halo-p-out 1 --halo-q-out 1 --hdf5 --tag tilt25in   # only the inner halo tilted
+python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.9 --halo-q 0.65 \
+    --sub-frac 0.05 --nhalo 1e7 --hdf5 --tag tri_sub0p05   # triaxial halo with substructure
 python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-schw --hdf5 --tag sphschw   # spherical control
 ```
 
