@@ -37,6 +37,22 @@ check_ringing.py         look for ringing (vertical breathing, radial oscillatio
   systematically resampled to equal-mass particles, which are then point-mirrored. This removes
   most of the Poisson noise in the action distribution and in M(<r) (e.g. halo M(<r) error
   ~0.3-2% instead of ~2-9% for 1e5 particles).
+* **Triaxial / tilted halo (optional, `--halo-p/--halo-q/--halo-tilt ...`, `tilted_halo.py`):** Dehnen
+  profile on ellipsoids m^2 = (pq)^(2/3) (X^2 + Y^2/p^2 + Z^2/q^2) (so M(<m) is the spherical M(r)),
+  tilted by `--halo-tilt` degrees out of the disc plane (default: the major axis rises out of the
+  plane, as in Han et al. 2022). Shape and tilt can change from inner to outer values across
+  `--halo-r-tilt` (e.g. a tilted triaxial inner halo inside a spherical outer one). The disc DF is
+  made self-consistent in the azimuthally averaged halo, so the halo's non-axisymmetric forcing
+  (printed as Q_T(R) and max|F_z|/F_R in the midplane) acts on the disc from t = 0. The halo is a
+  Schwarzschild orbit-superposition model in the full potential: density constrained on a radial
+  grid x real spherical harmonics (even l <= `--sch-lmax`, all m; AGAMA's own Targets need triaxial
+  symmetry), isotropy (`--sch-beta`) and regularisation (`--sch-reg`), weights solved with scipy
+  L-BFGS-B (AGAMA's `solveOpt` needs CVXOPT/GLPK, which this install lacks). Halo particles are taken
+  at evenly spaced times along each orbit and are always point-mirrored. `--halo-check` integrates a
+  subsample for 2 Gyr in the fixed potential and reports M(<r) and shape/tilt vs time. The orbit
+  library is saved as `model_<tag>_halo_orbits.npz` and the full potential as
+  `model_<tag>_potential_full.ini`. `--halo-schw` builds a spherical control the same way.
+  Not combinable with `--sub-frac`.
 * HDF5 output is point-symmetrically mirrored (`write_mirror_particles.py`); masses default to Msun,
   matching gadget4 `UnitMass_in_g = 1.988e33`.
 
@@ -48,6 +64,10 @@ python run_AGAMA_model.py ini/AGAMA_C7p5_MD0p02_Q1p2.ini --ndisk 1e6 --nhalo 1e7
 python run_AGAMA_model.py ini/AGAMA_C7p5_MD0p02_Q1p2.ini --gas-frac 0.1 --gas-cs 10 --ngas 1e6 --hdf5 --tag gas0p1
 python run_AGAMA_model.py ini/AGAMA_C7p5_MD0p02_Q1p2.ini --sub-frac 0.05 --nhalo 1e7 --hdf5 --tag sub0p05
 python run_AGAMA_model.py ini/AGAMA_C7p5_MD0p02_Q1p2.ini --quiet-start --ndisk 1e6 --nhalo 1e7 --hdf5 --tag qs
+python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 --hdf5 --tag tilt25
+python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 \
+    --halo-r-tilt 15 --halo-p-out 1 --halo-q-out 1 --hdf5 --tag tilt25in   # only the inner halo tilted
+python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-schw --hdf5 --tag sphschw   # spherical control
 ```
 
 For Gadget-4 runs with substructure, set `SofteningClassOfPartType3` to the halo softening class.

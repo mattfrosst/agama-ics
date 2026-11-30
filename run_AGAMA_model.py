@@ -24,6 +24,10 @@ Method (follows AGAMA's py/example_self_consistent_model*.py):
   Optional quiet start (--quiet-start, see quietstart.py): every component is sampled by
   stratification in action space (J_R, J_z, J_phi) from a weighted quasi-random pool, then
   point-mirrored; the text files then already contain the mirrored particles.
+  Optional triaxial / tilted halo (--halo-p, --halo-q, --halo-tilt, ...; see tilted_halo.py):
+  the disc is made self-consistent in the azimuthally averaged halo, and the halo is a
+  Schwarzschild orbit-superposition model in the full (disc + tilted halo) potential; its
+  particles are always point-mirrored (the halo text file contains the mirrored particles).
 
 Units: Msun, kpc, km/s (G = 4.30092e-6 kpc (km/s)^2 / Msun). Output text files are
 in these units; use --mass-unit when writing HDF5 to match Gadget's UnitMass.
@@ -33,6 +37,10 @@ Usage:
     python run_AGAMA_model.py AGAMA_*.ini --ndisk 200000 --nhalo 1000000 --hdf5
     python run_AGAMA_model.py AGAMA_C7p5_MD0p02.ini --gas-frac 0.1 --gas-cs 10 --ngas 20000 --hdf5
     python run_AGAMA_model.py AGAMA_C7p5_MD0p02.ini --sub-frac 0.05 --nhalo 1e7 --hdf5 --tag sub0p05
+    python run_AGAMA_model.py AGAMA_C10p0_MD0p01.ini --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 \
+        --quiet-start --hdf5 --tag tilt25
+    python run_AGAMA_model.py AGAMA_C10p0_MD0p01.ini --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 \
+        --halo-r-tilt 15 --halo-p-out 1 --halo-q-out 1 --hdf5 --tag tilt25in   # tilted inner halo only
 """
 import os
 import sys
@@ -134,7 +142,10 @@ def disc_profile(model, dfDisk, radii):
     return out
 
 
-def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, tol=0.01, maxcal=6):
+def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, tol=0.01, maxcal=6,
+                halo_static=None):
+    """halo_static: fixed (e.g. azimuthally averaged triaxial) halo density used instead of the
+    QuasiSpherical halo DF; the returned dfHalo is then None."""
     scm = dict(cfg['scm'])
     if gas is not None:
         # the gas layer is only ~10-50 pc thick: the CylSpline potential grid must resolve it
@@ -148,7 +159,10 @@ def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, 
     # initial guess for the density profiles
     densDiskInit = agama.Density(**cfg['potDisk'])
     # with substructure, the DF-based halo is only the smooth part of the host halo
-    densHaloInit = sub.dens_smooth if sub is not None else agama.Density(**cfg['potHalo'])
+    if halo_static is not None:
+        densHaloInit = halo_static
+    else:
+        densHaloInit = sub.dens_smooth if sub is not None else agama.Density(**cfg['potHalo'])
     model.components.append(agama.Component(density=densDiskInit, disklike=True))
     model.components.append(agama.Component(density=densHaloInit, disklike=False))
     if gas is not None:
@@ -165,6 +179,8 @@ def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, 
 
     def make_dfs():
         dfDisk = agama.DistributionFunction(potential=model.potential, **cfg['dfDisk'])
+        if halo_static is not None:
+            return dfDisk, None
         # isotropic DF reproducing the target halo density in the current total potential
         dfHalo = agama.DistributionFunction(type='QuasiSpherical', potential=model.potential,
                                             density=densHaloInit)
@@ -173,7 +189,8 @@ def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, 
     def iterate(label):
         dfDisk, dfHalo = make_dfs()
         model.components[0] = agama.Component(df=dfDisk, disklike=True, **cfg['scmDisk'])
-        model.components[1] = agama.Component(df=dfHalo, disklike=False, **cfg['scmHalo'])
+        if dfHalo is not None:
+            model.components[1] = agama.Component(df=dfHalo, disklike=False, **cfg['scmHalo'])
         t0 = time.time()
         model.iterate()
         if gas is not None:  # re-establish hydrostatic equilibrium in the new potential
@@ -228,6 +245,17 @@ def build_model(cfg, niter=5, verbose=True, gas=None, sub=None, calibrate=True, 
     # DFs consistent with the final potential, used for sampling
     dfDisk, dfHalo = make_dfs()
     return model, dfDisk, dfHalo
+
+
+def nonhalo_potential(model, scm, gas=None):
+    """CylSpline potential of the disc (+ gas) of the self-consistent model, on the SCM grid."""
+    k = {kk.lower(): v for kk, v in scm.items()}
+    dens = [model.components[0].density] + ([gas.density] if gas is not None else [])
+    return agama.Potential(type='CylSpline', density=dens[0] if len(dens) == 1 else agama.Density(*dens),
+                           symmetry='a', mmax=0, rmin=float(k.get('rmincyl', 0.01)),
+                           rmax=float(k.get('rmaxcyl', 50)), gridSizeR=int(k.get('sizeradialcyl', 50)),
+                           zmin=float(k.get('zmincyl', 0.04)), zmax=float(k.get('zmaxcyl', 10)),
+                           gridSizez=int(k.get('sizeverticalcyl', 30)))
 
 
 def write_text(filename, posvel, mass, u=None):
@@ -344,6 +372,42 @@ def main():
     ap.add_argument('--no-calibrate', action='store_true',
                     help='do not rescale the disc dispersions to the [Calibration] Qtarget')
     ap.add_argument('--no-diagnostics', action='store_true', help='skip rotation curve/profile output')
+    th = ap.add_argument_group('triaxial / tilted halo (tilted_halo.py; Schwarzschild orbit superposition)')
+    th.add_argument('--halo-p', type=float, default=1.0, help='inner halo axis ratio b/a (default 1)')
+    th.add_argument('--halo-q', type=float, default=1.0, help='inner halo axis ratio c/a (default 1)')
+    th.add_argument('--halo-tilt', type=float, default=0.0,
+                    help='inner halo tilt [deg] w.r.t. the disc plane (default 0 = aligned)')
+    th.add_argument('--halo-tilt-axis', choices=['y', 'x'], default='y',
+                    help='y: rotate about the halo intermediate axis, i.e. the major axis rises out of the '
+                         'disc plane (Han et al. 2022; default); x: rotate about the major axis')
+    th.add_argument('--halo-phi', type=float, default=0.0, help='azimuth of the halo major axis in the disc plane [deg]')
+    th.add_argument('--halo-r-tilt', type=float, default=np.inf,
+                    help='radius [kpc] of the transition from the inner to the outer halo shape/tilt '
+                         '(default inf: whole halo has the inner shape and tilt)')
+    th.add_argument('--halo-tilt-out', type=float, default=0.0, help='outer halo tilt [deg] (default 0)')
+    th.add_argument('--halo-p-out', type=float, default=None, help='outer b/a (default: --halo-p)')
+    th.add_argument('--halo-q-out', type=float, default=None, help='outer c/a (default: --halo-q)')
+    th.add_argument('--halo-twist-k', type=float, default=4.0,
+                    help='sharpness k of the transition w(r) = 1/(1+(r/r_t)^k) (default 4)')
+    th.add_argument('--halo-schw', action='store_true',
+                    help='build the halo with the Schwarzschild method even if it is spherical and aligned '
+                         '(spherical control built the same way as the triaxial runs)')
+    th.add_argument('--halo-lmax', type=int, default=8, help='lmax of the halo Multipole potential (default 8)')
+    th.add_argument('--sch-norb', type=float, default=5e4, help='number of orbits (default 5e4)')
+    th.add_argument('--sch-periods', type=float, default=50, help='integration time in orbital periods (default 50)')
+    th.add_argument('--sch-ntraj', type=int, default=500, help='trajectory samples per orbit for the fit (default 500)')
+    th.add_argument('--sch-lmax', type=int, default=6, help='lmax of the density constraints (default 6)')
+    th.add_argument('--sch-nr', type=int, default=30, help='radial nodes of the density constraints (default 30)')
+    th.add_argument('--sch-rmax', type=float, default=None, help='outer radius of the constraints [kpc] (default 30 a)')
+    th.add_argument('--sch-beta', type=float, default=0.0, help='target velocity anisotropy beta (default 0 = isotropic)')
+    th.add_argument('--sch-no-kin', action='store_true', help='no anisotropy constraint (density + regularisation only)')
+    th.add_argument('--sch-tol', type=float, default=2e-3, help='density constraint tolerance relative to local l=0 term')
+    th.add_argument('--sch-tol-kin', type=float, default=2e-2, help='anisotropy constraint tolerance')
+    th.add_argument('--sch-reg', type=float, default=2.0,
+                    help='regularisation towards equal orbit weights, in units of the constraint chi^2 per '
+                         'mean squared weight deviation (default 2; larger = smoother weights, looser fit)')
+    th.add_argument('--halo-check', action='store_true',
+                    help='integrate a halo subsample for 2 Gyr in the fixed potential and report M(<r) and shape/tilt')
     args = ap.parse_args()
 
     if args.seed is not None and hasattr(agama, 'setRandomSeed'):
@@ -355,6 +419,22 @@ def main():
         tag = name + ('_' + args.tag if args.tag else '')
         print('=' * 70 + '\nModel %s  (from %s)' % (tag, ini))
         cfg = read_ini(ini, args.halo_cutoff)
+        halo = None
+        if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw
+                or (args.halo_p_out not in (None, 1)) or (args.halo_q_out not in (None, 1)) or args.halo_tilt_out != 0):
+            from tilted_halo import TiltedHalo
+            if args.sub_frac > 0:
+                raise ValueError('--sub-frac is not supported with a triaxial / tilted halo')
+            hp = {k.lower(): v for k, v in cfg['potHalo'].items()}
+            if hp.get('type', '').lower() != 'dehnen':
+                raise ValueError('triaxial / tilted halo needs a type=Dehnen [Potential dark halo]')
+            if args.halo_cutoff:
+                print('  WARNING: --halo-cutoff is ignored for the triaxial / tilted halo')
+            halo = TiltedHalo(float(hp['mass']), float(hp['scaleradius']), float(hp.get('gamma', 1)),
+                              p=args.halo_p, q=args.halo_q, tilt=args.halo_tilt, tilt_axis=args.halo_tilt_axis,
+                              phi=args.halo_phi, p_out=args.halo_p_out, q_out=args.halo_q_out,
+                              tilt_out=args.halo_tilt_out, r_tilt=args.halo_r_tilt, sharpness=args.halo_twist_k)
+            print('  triaxial / tilted halo: ' + halo.summary())
         gas = None
         if args.gas_frac > 0:
             from gas_disc import GasDisc
@@ -376,7 +456,9 @@ def main():
             print('  substructure: ' + sub.summary())
         t0 = time.time()
         model, dfDisk, dfHalo = build_model(cfg, niter=args.niter, gas=gas, sub=sub,
-                                            calibrate=not args.no_calibrate)
+                                            calibrate=not args.no_calibrate,
+                                            halo_static=halo.axisymmetric_density(lmax=args.halo_lmax)
+                                            if halo is not None else None)
         print('Model built in %.1f s' % (time.time() - t0))
         Rd_ = float(cfg['dfDisk'].get('Rdisk', 2.0))
         prof = disc_profile(model, dfDisk, Rd_ * np.array([0.5, 1, 1.5, 2, 3, 4]))
@@ -396,21 +478,59 @@ def main():
             write_diagnostics(prefix, model, dfDisk, cfg, Rdisk)
         model.potential.export(prefix + '_potential.ini')
 
+        if halo is not None:
+            import tilted_halo as TH
+            # full potential in which the halo orbits are integrated: tilted halo + disc (+ gas)
+            pot_halo = halo.potential(lmax=args.halo_lmax)
+            pot_full = agama.Potential(pot_halo, nonhalo_potential(model, cfg['scm'], gas))
+            pot_full.export(prefix + '_potential_full.ini')
+            Rc = np.array([1., 2., 5., 10., 20.])
+            ph = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+            def vc_phiavg(R):
+                pts = np.column_stack((R * np.cos(ph), R * np.sin(ph), 0 * ph))
+                FR = (pot_full.force(pts) * np.column_stack((np.cos(ph), np.sin(ph), 0 * ph))).sum(axis=1)
+                return np.sqrt(-R * FR.mean())
+            vc_full = [vc_phiavg(R) for R in Rc]
+            vc_scm = np.sqrt(-Rc * model.potential.force(np.column_stack((Rc, 0 * Rc, 0 * Rc)))[:, 0])
+            print('  v_c at R = %s kpc: disc SCM (axisymmetrised halo) %s, full potential (phi-averaged) %s km/s' %
+                  (Rc, np.array2string(vc_scm, precision=1), np.array2string(np.array(vc_full), precision=1)))
+            fp = TH.forcing_profile(pot_full, np.array([1., 2., 3., 4., 6., 8., 10., 15.]))
+            print('  halo forcing in the disc midplane: R [kpc], Q_T = max|F_phi|/<|F_R|>, max|F_z|/<|F_R|>')
+            for row in fp:
+                print('        %5.1f   %.4f   %.4f' % tuple(row))
+
         nhalo = even(args.nhalo - (sub.npart.sum() if sub is not None else 0))  # smooth-halo particles
         print('Sampling %d disc and %d %shalo particles...' % (even(args.ndisk), nhalo, 'smooth ' if sub else ''))
         t0 = time.time()
         gmD = agama.GalaxyModel(potential=model.potential, df=dfDisk, af=model.af)
-        gmH = agama.GalaxyModel(potential=model.potential, df=dfHalo, af=model.af)
+        gmH = agama.GalaxyModel(potential=model.potential, df=dfHalo, af=model.af) if halo is None else None
         rng = np.random.default_rng(args.seed)
         if args.quiet_start:
             from quietstart import quiet_sample
             posvelD, massD, _ = quiet_sample(lambda n: gmD.sample(n, method=1) + (None,), model.af,
                                              even(args.ndisk) // 2, rng, oversample=args.qs_oversample, label='disc')
-            posvelH, massH, _ = quiet_sample(lambda n: gmH.sample(n, method=1) + (None,), model.af,
-                                             nhalo // 2, rng, oversample=args.qs_oversample, label='halo')
+            if halo is None:
+                posvelH, massH, _ = quiet_sample(lambda n: gmH.sample(n, method=1) + (None,), model.af,
+                                                 nhalo // 2, rng, oversample=args.qs_oversample, label='halo')
         else:
             posvelD, massD = gmD.sample(even(args.ndisk))
-            posvelH, massH = gmH.sample(nhalo)
+            if halo is None:
+                posvelH, massH = gmH.sample(nhalo)
+        if halo is not None:
+            # orbit-based halo: evenly spaced times along each orbit + point mirroring (also without
+            # --quiet-start); the disc is sampled from its DF as usual
+            lib = TH.build_schwarzschild(halo, pot_full, halo_pot=pot_halo, norb=int(args.sch_norb), n_periods=args.sch_periods,
+                                         ntraj=args.sch_ntraj, lmax=args.sch_lmax, nr=args.sch_nr,
+                                         rmax=args.sch_rmax, beta=args.sch_beta, tol_dens=args.sch_tol,
+                                         tol_kin=args.sch_tol_kin, reg=args.sch_reg, kinematic=not args.sch_no_kin)
+            posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng)
+            np.savez(prefix + '_halo_orbits.npz', ic=lib['ic'], inttime=lib['inttime'], weights=lib['weights'],
+                     prior=lib['prior'], gridr=lib['gridr'], err_dens=lib['err_dens'], beta=lib['beta'],
+                     params=halo.summary(), argv=' '.join(sys.argv))
+            print('  wrote %s' % (prefix + '_halo_orbits.npz'))
+            if args.halo_check:
+                TH.check_equilibrium(pot_full, posvelH, massH, rng=rng,
+                                     target=TH.halo_shape_profile(halo, (5., 10., 20., 40.)))
         print('  sampled in %.1f s; disc mass %.4g, halo mass %.4g Msun' %
               (time.time() - t0, massD.sum(), massH.sum()))
 
@@ -456,12 +576,14 @@ def main():
                 print('  WARNING: ' + w)
             print('  wrote %s' % fsub)
 
-        if args.hdf5 and (sub is not None or args.quiet_start):
+        if args.hdf5 and (sub is not None or args.quiet_start or halo is not None):
             from write_mirror_particles import mirror_agama_all
             fh5 = os.path.join(args.outdir, 'model_final_%s.hdf5' % tag)
-            # quiet start: particles are already mirrored, so the writer must not mirror again
+            # quiet start: particles are already mirrored, so the writer must not mirror again;
+            # the orbit-based (triaxial / tilted) halo is always mirrored already
             ids = mirror_agama_all(fstars, fdm, fh5, gas_file_in=fgas, sub=S if sub is not None else None,
-                                   mass_unit=args.mass_unit, mirror=not args.quiet_start)
+                                   mass_unit=args.mass_unit, mirror=not args.quiet_start,
+                                   mirror_dm=False if halo is not None else None)
             print('  wrote %s (masses in units of %.3g Msun)' % (fh5, args.mass_unit))
             if sub is not None:
                 # catalogue with the ParticleID range of each subhalo (PartType3, contiguous per subhalo)
