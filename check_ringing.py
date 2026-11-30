@@ -9,6 +9,10 @@ In annuli around several radii, for each snapshot:
   sigma_R, sigma_z                             -> dispersion breathing (~P_kappa/2, P_z/2)
   Sigma(t)/Sigma(0)                            -> radial mass redistribution
 Everything is measured relative to the stellar disc's centre of mass and mean velocity.
+With --disc-frame, each snapshot is also rotated so that z is along the angular momentum of the
+inner stellar disc (disc_frame.py), for discs that tilt or precess (tilted halo runs); annuli are
+then selected in the disc plane. Combine with --local-plane to also remove the warp (each annulus'
+tilt relative to the inner disc). Outputs then get the suffix _discframe.
 
 If --potential (an AGAMA potential .ini exported by run_AGAMA_model.py) is given, the vertical
 (P_z = 2pi/nu), epicyclic (P_kappa = 2pi/kappa) periods at each radius are computed and compared
@@ -72,6 +76,10 @@ def main():
     ap.add_argument('--local-plane', action='store_true',
                     help='measure z, v_z relative to each annulus\' best-fit plane (removes tilts/bending '
                          'from the thickness); the tilt of each annulus is also recorded')
+    ap.add_argument('--disc-frame', action='store_true',
+                    help='rotate each snapshot into the frame of the inner stellar disc (tilting/precessing discs)')
+    ap.add_argument('--frame-rmax', type=float, default=4.0,
+                    help='radius [kpc] within which the disc angular momentum defines the frame (default 4)')
     ap.add_argument('--compare', default=None, help='output dir of another run with ringing.npz')
     ap.add_argument('--labels', nargs=2, default=['this run', 'compare'])
     args = ap.parse_args()
@@ -83,17 +91,27 @@ def main():
     keys = ['medz', 'zvz', 'vR', 'sigR', 'sigz', 'Sigma', 'tilt']
     data = {c: {k: np.zeros((len(files), len(radii))) for k in keys} for c in comps}
     T = np.zeros(len(files))
+    incl = np.zeros((len(files), 2))
+    sfx = '_discframe' if args.disc_frame else ''
     for i, fn in enumerate(files):
         with h5py.File(fn, 'r') as f:
             T[i] = f['Header'].attrs['Time']
             ms = f['PartType2/Masses'][:]
-            xc = np.average(f['PartType2/Coordinates'][:], axis=0, weights=ms)
-            vc = np.average(f['PartType2/Velocities'][:], axis=0, weights=ms)
+            if args.disc_frame:
+                from disc_frame import disc_frame, tilt_angles
+                xc, vc, Mrot = disc_frame(f['PartType2/Coordinates'][:], f['PartType2/Velocities'][:], ms,
+                                          rmax=args.frame_rmax)
+                incl[i] = tilt_angles(Mrot)
+            else:
+                xc = np.average(f['PartType2/Coordinates'][:], axis=0, weights=ms)
+                vc = np.average(f['PartType2/Velocities'][:], axis=0, weights=ms)
+                Mrot = np.eye(3)
             for c in comps:
                 g = 'PartType%d' % c
                 if g not in f:
                     continue
-                pos = f[g]['Coordinates'][:] - xc; vel = f[g]['Velocities'][:] - vc; m = f[g]['Masses'][:]
+                pos = (f[g]['Coordinates'][:] - xc) @ Mrot; vel = (f[g]['Velocities'][:] - vc) @ Mrot
+                m = f[g]['Masses'][:]
                 for j, (R0, dR) in enumerate(zip(radii, dRs)):
                     st = annulus_stats(pos, vel, m, R0, dR, local_plane=args.local_plane)
                     for k in keys:
@@ -113,6 +131,9 @@ def main():
 
     # ---- text summary ----
     print('Snapshots: %d, t = %.4f - %.4f, dt = %.4f' % (len(T), T[0], T[-1], np.median(np.diff(T))))
+    if args.disc_frame:
+        print('Disc frame (r < %g kpc): inclination of the disc normal from the fixed z axis [deg]: %s' %
+              (args.frame_rmax, np.array2string(incl[:, 0], precision=1, max_line_width=200)))
     for c in present:
         print('\n%s' % comps[c].upper())
         print('  R    medz(0)->medz(end)  [min,max]/medz(0)   max|<zv_z>|   <v_R> rms [km/s]   Sigma(end)/Sigma(0)'
@@ -156,13 +177,13 @@ def main():
                 a.set_title('%s disc' % comps[c]); a.legend(fontsize=6.5, ncol=2)
         ax[-1, jc].set_xlabel('t [kpc/(km/s) = 0.978 Gyr]')
     fig.tight_layout()
-    out = os.path.join(args.outdir, 'ringing.png')
+    out = os.path.join(args.outdir, 'ringing%s.png' % sfx)
     fig.savefig(out, dpi=120)
-    np.savez(os.path.join(args.outdir, 'ringing.npz'), t=T, radii=radii,
+    np.savez(os.path.join(args.outdir, 'ringing%s.npz' % sfx), t=T, radii=radii, incl=incl,
              **{'%s_%s' % (comps[c], k): data[c][k] for c in present for k in keys})
-    print('\nwrote %s and ringing.npz' % out)
+    print('\nwrote %s and ringing%s.npz' % (out, sfx))
     if args.compare:
-        compare_runs(args.outdir, args.compare, args.labels)
+        compare_runs(args.outdir, args.compare, args.labels, sfx)
 
 
 def amplitudes(t, d):
@@ -174,8 +195,9 @@ def amplitudes(t, d):
             np.sqrt(np.mean(d['zvz'] ** 2)), np.sqrt(np.mean(th ** 2)))
 
 
-def compare_runs(dir_a, dir_b, labels):
-    A = np.load(os.path.join(dir_a, 'ringing.npz')); B = np.load(os.path.join(dir_b, 'ringing.npz'))
+def compare_runs(dir_a, dir_b, labels, sfx=''):
+    """Both runs must have been analysed the same way (ringing<sfx>.npz)."""
+    A = np.load(os.path.join(dir_a, 'ringing%s.npz' % sfx)); B = np.load(os.path.join(dir_b, 'ringing%s.npz' % sfx))
     radii = A['radii']
     comps = [c for c in ('stars', 'gas') if '%s_vR' % c in A.files and '%s_vR' % c in B.files]
     print('\nRinging amplitudes (%s vs %s):' % tuple(labels))
@@ -209,7 +231,7 @@ def compare_runs(dir_a, dir_b, labels):
                 a.legend(fontsize=6, ncol=2)
         ax[-1, jc].set_xlabel('t [kpc/(km/s) = 0.978 Gyr]')
     fig.tight_layout()
-    out = os.path.join(dir_a, 'ringing_compare.png')
+    out = os.path.join(dir_a, 'ringing_compare%s.png' % sfx)
     fig.savefig(out, dpi=120)
     print('wrote', out)
 
