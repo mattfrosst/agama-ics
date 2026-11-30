@@ -1,5 +1,6 @@
 # generated model outputs (regenerate with run_AGAMA_model.py)
 test_run/
+seeds/
 *.hdf5
 model_*.txt
 model_*.ini
