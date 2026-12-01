@@ -438,6 +438,44 @@ def spin_flip(lib, axis, frac, rng, verbose=True):
     return flip
 
 
+def spin_to_lambda(xv, mass, oid, lib, axis, lam_target, rng, H=0.07, verbose=True):
+    """Time-reverse whole orbits (in random order, among those whose time-averaged L.axis has the
+    opposite sign to lam_target) until the Bullock spin along `axis` within r200 equals lam_target.
+    Works on already sampled particles (orbit index oid); r200 does not change, since positions
+    are untouched. Modifies xv in place and returns the boolean flip mask over the orbits."""
+    G = 4.30091727067736e-06
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    r = np.linalg.norm(xv[:, :3], axis=1)
+    o = np.argsort(r)
+    M = np.cumsum(mass[o])
+    rho_c = 3 * H ** 2 / (8 * np.pi * G)
+    i = max(np.searchsorted(-(M / (4. / 3 * np.pi * r[o] ** 3)), -200 * rho_c) - 1, 0)
+    R, Mi = r[o][i], M[i]
+    norm = np.sqrt(2) * Mi * np.sqrt(G * Mi / R) * R
+    inside = r <= R
+    Ln = np.cross(xv[:, :3], xv[:, 3:]).dot(axis) * mass
+    c = np.bincount(oid[inside], weights=Ln[inside], minlength=len(lib['weights']))  # per-orbit J_n within r200
+    lam0 = c.sum() / norm
+    sgn = np.sign(lam_target - lam0)
+    cand = np.where(np.sign(lib['Lmean'].dot(axis)) == -sgn)[0]
+    cand = cand[rng.permutation(len(cand))]
+    lam = lam0 - 2 * np.cumsum(c[cand]) / norm  # spin after reversing the first k candidates
+    reach = np.where(sgn * (lam - lam_target) >= 0)[0]
+    if len(reach) == 0:
+        raise ValueError('lambda\'=%.4f is not reachable about this axis: the maximum is %.4f' %
+                         (lam_target, lam0 - 2 * np.sum(c[cand][sgn * c[cand] < 0]) / norm))
+    k = reach[0] + 1
+    flip = np.zeros(len(lib['weights']), bool)
+    flip[cand[:k]] = True
+    xv[flip[oid], 3:] *= -1
+    if verbose:
+        w = lib['weights']
+        print('  halo spin: reversed %d of %d orbits (%.1f%% of the mass) to reach lambda\'=%.4f within '
+              'r200=%.0f kpc (target %.4f; %.4f before)' %
+              (k, len(flip), 100 * w[flip].sum() / w.sum(), lam[k - 1], R, lam_target, lam0))
+    return flip
+
+
 def spin_parameter(xv, mass, axis, radii=(10., 20., 50., 100.), H=0.07, verbose=True):
     """Bullock et al. (2001) spin lambda' = J / (sqrt(2) M V R) within r200 (mean density 200 rho_crit,
     H in km/s/kpc), for the component of J along `axis` and for |J|, plus j_n(<r) = J.axis / M at `radii`."""
@@ -463,15 +501,15 @@ def spin_parameter(xv, mass, axis, radii=(10., 20., 50., 100.), H=0.07, verbose=
     return dict(r200=R, lam_n=lam_n, lam=lam, jn=np.array(jn))
 
 
-def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True, flip=None):
+def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True, flip=None, return_orbit=False):
     """2 * (nbody // 2) equal-mass particles: nbody/2 drawn from the orbit library at evenly
     spaced times along each orbit, plus their point-mirrored copies. flip: boolean mask of orbits
     whose velocities are reversed (spin_flip); mirroring (x, v) -> (-x, -v) keeps L, so the
-    mirrored copies spin the same way."""
+    mirrored copies spin the same way. return_orbit: also return each particle's orbit index."""
     nhalf = nbody // 2
     cnt = systematic_counts(lib['weights'], nhalf, rng)
     use = np.where(cnt > 0)[0]
-    out = []
+    out, oid = [], []
     for s in range(0, len(use), chunk):
         idx = use[s:s + chunk]
         # trajsize = n + 1 stores t = 0, T/n, ..., T; dropping t = 0 leaves n evenly spaced times
@@ -482,12 +520,16 @@ def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True, flip=No
             if flip is not None and flip[i]:
                 t[:, 3:] *= -1
             out.append(t)
+            oid.append(np.full(len(t), i))
     xv = np.concatenate(out)
     if verbose:
         print('  halo: %d particles from %d orbits (max %d per orbit), + mirror' %
               (len(xv), len(use), cnt.max()))
     xv = np.concatenate((xv, -xv))
     mass = np.full(len(xv), lib['weights'].sum() / len(xv))
+    if return_orbit:
+        oid = np.concatenate(oid)
+        return xv, mass, np.concatenate((oid, oid))
     return xv, mass
 
 

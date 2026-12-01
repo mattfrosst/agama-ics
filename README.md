@@ -62,7 +62,8 @@ check_ringing.py         look for ringing (vertical breathing, radial oscillatio
   (f < 0 spins about -axis). Reversing a whole orbit keeps its time-averaged density, so the
   equilibrium is exact (flipping single particles would not be in a triaxial halo, where L along an
   axis is not conserved on box orbits). Only tube orbits about the axis carry net spin, so the
-  maximum (f = 1) depends on the shape. The log reports lambda' (Bullock et al. 2001) within r200;
+  maximum (f = 1) depends on the shape. `--halo-spin-lambda L` instead reverses orbits (in random order) until
+  lambda' within r200 equals L exactly (e.g. 0.035, the cosmological median). The log reports lambda' (Bullock et al. 2001) within r200;
   `--halo-check` also follows j_n(<r) for 2 Gyr. Not combinable with `--sub-frac`.
 * HDF5 output is point-symmetrically mirrored (`write_mirror_particles.py`); masses default to Msun,
   matching gadget4 `UnitMass_in_g = 1.988e33`.

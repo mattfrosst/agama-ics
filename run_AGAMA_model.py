@@ -399,6 +399,10 @@ def main():
                     help='halo rotation: fraction of the orbits circulating against the spin axis that are '
                          'time-reversed (0 = no net rotation, 1 = maximal; negative = spin about -axis). '
                          'Per orbit, so the halo stays in equilibrium. Not with --sub-frac')
+    th.add_argument('--halo-spin-lambda', type=float, default=None,
+                    help='target Bullock spin lambda\' within r200 about the spin axis (e.g. 0.035, the '
+                         'cosmological median): whole orbits are reversed until it is reached exactly. '
+                         'Instead of --halo-spin; not with --sub-frac')
     th.add_argument('--halo-spin-axis', choices=('major', 'intermediate', 'minor'), default='major',
                     help='spin axis = this principal axis of the inner halo (default major)')
     th.add_argument('--halo-spin-theta', type=float, default=None,
@@ -433,11 +437,14 @@ def main():
         print('=' * 70 + '\nModel %s  (from %s)' % (tag, ini))
         cfg = read_ini(ini, args.halo_cutoff)
         halo = spin_axis = None
-        if args.halo_spin != 0 and args.sub_frac > 0:
+        spin_on = args.halo_spin != 0 or args.halo_spin_lambda is not None
+        if args.halo_spin != 0 and args.halo_spin_lambda is not None:
+            raise ValueError('give either --halo-spin or --halo-spin-lambda, not both')
+        if spin_on and args.sub_frac > 0:
             raise ValueError('--halo-spin is only supported for haloes without substructure (--sub-frac 0)')
         if abs(args.halo_spin) > 1:
             raise ValueError('--halo-spin must be in [-1, 1]')
-        if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw or args.halo_spin != 0
+        if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw or spin_on
                 or (args.halo_p_out not in (None, 1)) or (args.halo_q_out not in (None, 1)) or args.halo_tilt_out != 0):
             from tilted_halo import TiltedHalo
             hp = {k.lower(): v for k, v in cfg['potHalo'].items()}
@@ -450,7 +457,7 @@ def main():
                               phi=args.halo_phi, p_out=args.halo_p_out, q_out=args.halo_q_out,
                               tilt_out=args.halo_tilt_out, r_tilt=args.halo_r_tilt, sharpness=args.halo_twist_k)
             print('  triaxial / tilted halo: ' + halo.summary())
-            if args.halo_spin != 0:
+            if spin_on:
                 if args.halo_spin_theta is not None:
                     t_, f_ = np.radians(args.halo_spin_theta), np.radians(args.halo_spin_phi)
                     spin_axis = np.array([np.sin(t_) * np.cos(f_), np.sin(t_) * np.sin(f_), np.cos(t_)])
@@ -458,8 +465,9 @@ def main():
                 else:
                     spin_axis = halo.axes(0.0)[:, ['major', 'intermediate', 'minor'].index(args.halo_spin_axis)]
                     what = 'inner-halo %s axis' % args.halo_spin_axis
-                print('  halo spin: flip fraction %.3g about the %s, n = %s (%.1f deg from the disc axis)' %
-                      (args.halo_spin, what, np.array2string(spin_axis, precision=3),
+                print('  halo spin: %s about the %s, n = %s (%.1f deg from the disc axis)' %
+                      ('flip fraction %.3g' % args.halo_spin if args.halo_spin_lambda is None
+                       else "target lambda'=%.4g" % args.halo_spin_lambda, what, np.array2string(spin_axis, precision=3),
                        np.degrees(np.arccos(np.clip(spin_axis[2], -1, 1)))))
         gas = None
         if args.gas_frac > 0:
@@ -568,11 +576,15 @@ def main():
                 sub_centres = TH.sample_points(lib['ic'], lib['inttime'], w_sub, pot_full, len(sub.mass), rng)
                 extra = dict(weights_sub=w_sub, err_dens_sub=rep_sub['err_dens'], beta_sub=rep_sub['beta'])
             flip = None
-            if spin_axis is not None:
+            if spin_axis is not None and args.halo_spin_lambda is None:
                 flip = TH.spin_flip(lib, spin_axis, args.halo_spin, rng)
-                extra.update(spin_flip=flip, spin_axis=spin_axis, Lmean=lib['Lmean'])
-            posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng, flip=flip)
+            if spin_axis is not None and args.halo_spin_lambda is not None:
+                posvelH, massH, oidH = TH.sample_orbits(lib, pot_full, nhalo, rng, return_orbit=True)
+                flip = TH.spin_to_lambda(posvelH, massH, oidH, lib, spin_axis, args.halo_spin_lambda, rng)
+            else:
+                posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng, flip=flip)
             if spin_axis is not None:
+                extra.update(spin_flip=flip, spin_axis=spin_axis, Lmean=lib['Lmean'])
                 TH.spin_parameter(posvelH, massH, spin_axis)
             np.savez(prefix + '_halo_orbits.npz', ic=lib['ic'], inttime=lib['inttime'], weights=lib['weights'],
                      prior=lib['prior'], gridr=lib['gridr'], err_dens=lib['err_dens'], beta=lib['beta'],
