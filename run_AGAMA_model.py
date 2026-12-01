@@ -395,6 +395,16 @@ def main():
     th.add_argument('--halo-schw', action='store_true',
                     help='build the halo with the Schwarzschild method even if it is spherical and aligned '
                          '(spherical control built the same way as the triaxial runs)')
+    th.add_argument('--halo-spin', type=float, default=0.0,
+                    help='halo rotation: fraction of the orbits circulating against the spin axis that are '
+                         'time-reversed (0 = no net rotation, 1 = maximal; negative = spin about -axis). '
+                         'Per orbit, so the halo stays in equilibrium. Not with --sub-frac')
+    th.add_argument('--halo-spin-axis', choices=('major', 'intermediate', 'minor'), default='major',
+                    help='spin axis = this principal axis of the inner halo (default major)')
+    th.add_argument('--halo-spin-theta', type=float, default=None,
+                    help='explicit spin axis: angle from the disc axis z [deg] (overrides --halo-spin-axis)')
+    th.add_argument('--halo-spin-phi', type=float, default=0.0,
+                    help='azimuth of the explicit spin axis from the disc x axis [deg] (default 0)')
     th.add_argument('--halo-lmax', type=int, default=8, help='lmax of the halo Multipole potential (default 8)')
     th.add_argument('--sch-norb', type=float, default=5e4, help='number of orbits (default 5e4)')
     th.add_argument('--sch-periods', type=float, default=50, help='integration time in orbital periods (default 50)')
@@ -422,8 +432,12 @@ def main():
         tag = name + ('_' + args.tag if args.tag else '')
         print('=' * 70 + '\nModel %s  (from %s)' % (tag, ini))
         cfg = read_ini(ini, args.halo_cutoff)
-        halo = None
-        if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw
+        halo = spin_axis = None
+        if args.halo_spin != 0 and args.sub_frac > 0:
+            raise ValueError('--halo-spin is only supported for haloes without substructure (--sub-frac 0)')
+        if abs(args.halo_spin) > 1:
+            raise ValueError('--halo-spin must be in [-1, 1]')
+        if (args.halo_p != 1 or args.halo_q != 1 or args.halo_tilt != 0 or args.halo_schw or args.halo_spin != 0
                 or (args.halo_p_out not in (None, 1)) or (args.halo_q_out not in (None, 1)) or args.halo_tilt_out != 0):
             from tilted_halo import TiltedHalo
             hp = {k.lower(): v for k, v in cfg['potHalo'].items()}
@@ -436,6 +450,17 @@ def main():
                               phi=args.halo_phi, p_out=args.halo_p_out, q_out=args.halo_q_out,
                               tilt_out=args.halo_tilt_out, r_tilt=args.halo_r_tilt, sharpness=args.halo_twist_k)
             print('  triaxial / tilted halo: ' + halo.summary())
+            if args.halo_spin != 0:
+                if args.halo_spin_theta is not None:
+                    t_, f_ = np.radians(args.halo_spin_theta), np.radians(args.halo_spin_phi)
+                    spin_axis = np.array([np.sin(t_) * np.cos(f_), np.sin(t_) * np.sin(f_), np.cos(t_)])
+                    what = 'theta=%.1f, phi=%.1f deg' % (args.halo_spin_theta, args.halo_spin_phi)
+                else:
+                    spin_axis = halo.axes(0.0)[:, ['major', 'intermediate', 'minor'].index(args.halo_spin_axis)]
+                    what = 'inner-halo %s axis' % args.halo_spin_axis
+                print('  halo spin: flip fraction %.3g about the %s, n = %s (%.1f deg from the disc axis)' %
+                      (args.halo_spin, what, np.array2string(spin_axis, precision=3),
+                       np.degrees(np.arccos(np.clip(spin_axis[2], -1, 1)))))
         gas = None
         if args.gas_frac > 0:
             from gas_disc import GasDisc
@@ -542,14 +567,20 @@ def main():
                 w_sub, _, _, rep_sub = TH.reweight(lib, sub.dens_mean, sub.local_fraction, maxiter=3000)
                 sub_centres = TH.sample_points(lib['ic'], lib['inttime'], w_sub, pot_full, len(sub.mass), rng)
                 extra = dict(weights_sub=w_sub, err_dens_sub=rep_sub['err_dens'], beta_sub=rep_sub['beta'])
-            posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng)
+            flip = None
+            if spin_axis is not None:
+                flip = TH.spin_flip(lib, spin_axis, args.halo_spin, rng)
+                extra.update(spin_flip=flip, spin_axis=spin_axis, Lmean=lib['Lmean'])
+            posvelH, massH = TH.sample_orbits(lib, pot_full, nhalo, rng, flip=flip)
+            if spin_axis is not None:
+                TH.spin_parameter(posvelH, massH, spin_axis)
             np.savez(prefix + '_halo_orbits.npz', ic=lib['ic'], inttime=lib['inttime'], weights=lib['weights'],
                      prior=lib['prior'], gridr=lib['gridr'], err_dens=lib['err_dens'], beta=lib['beta'],
                      params=halo.summary(), argv=' '.join(sys.argv), **extra)
             print('  wrote %s' % (prefix + '_halo_orbits.npz'))
             if args.halo_check:
                 TH.check_equilibrium(pot_full, posvelH, massH, rng=rng,
-                                     target=TH.halo_shape_profile(halo, (5., 10., 20., 40.)))
+                                     target=TH.halo_shape_profile(halo, (5., 10., 20., 40.)), spin_axis=spin_axis)
         print('  sampled in %.1f s; disc mass %.4g, halo mass %.4g Msun' %
               (time.time() - t0, massD.sum(), massH.sum()))
 

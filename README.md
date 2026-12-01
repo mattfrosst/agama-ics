@@ -56,6 +56,14 @@ check_ringing.py         look for ringing (vertical breathing, radial oscillatio
   the anti-biased f above at the host's ellipsoidal radius m): the smooth halo and the subhalo centres are two weight sets fitted
   on the same orbit library (centres drawn at random times along their orbits, not mirrored), so the
   mean potential is exactly the triaxial host's. Subhalo weights are saved as `weights_sub` in the npz.
+  `--halo-spin f` makes the halo stream about a spin axis (default the inner halo's major axis;
+  `--halo-spin-axis`, or `--halo-spin-theta/--halo-spin-phi` for any direction): each orbit whose
+  time-averaged angular momentum points against the axis is time-reversed with probability f
+  (f < 0 spins about -axis). Reversing a whole orbit keeps its time-averaged density, so the
+  equilibrium is exact (flipping single particles would not be in a triaxial halo, where L along an
+  axis is not conserved on box orbits). Only tube orbits about the axis carry net spin, so the
+  maximum (f = 1) depends on the shape. The log reports lambda' (Bullock et al. 2001) within r200;
+  `--halo-check` also follows j_n(<r) for 2 Gyr. Not combinable with `--sub-frac`.
 * HDF5 output is point-symmetrically mirrored (`write_mirror_particles.py`); masses default to Msun,
   matching gadget4 `UnitMass_in_g = 1.988e33`.
 
@@ -72,6 +80,8 @@ python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75
     --halo-r-tilt 15 --halo-p-out 1 --halo-q-out 1 --hdf5 --tag tilt25in   # only the inner halo tilted
 python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.9 --halo-q 0.65 \
     --sub-frac 0.05 --nhalo 1e7 --hdf5 --tag tri_sub0p05   # triaxial halo with substructure
+python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-p 0.75 --halo-q 0.7 --halo-tilt 25 \
+    --halo-spin 0.5 --hdf5 --tag tilt25_spin0p5   # tilted halo streaming about its major axis
 python run_AGAMA_model.py ini/AGAMA_C10p0_MD0p01.ini --quiet-start --halo-schw --hdf5 --tag sphschw   # spherical control
 ```
 

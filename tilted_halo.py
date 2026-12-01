@@ -106,6 +106,19 @@ class TiltedHalo:
             X, Y, Z = x0, c * y0 + s * z0, -s * y0 + c * z0
         return X, Y, Z, p, q
 
+    def axes(self, r=0.0):
+        """Unit vectors of the local halo principal axes (major, intermediate, minor) at radius r,
+        in disc coordinates (columns of the returned 3x3 matrix)."""
+        th = float(self.shape_at(r)[2])
+        c, s = np.cos(th), np.sin(th)
+        if self.tilt_axis == 'y':
+            e = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]]).T
+        else:
+            e = np.array([[1, 0, 0], [0, c, s], [0, -s, c]]).T
+        cf, sf = np.cos(self.phi), np.sin(self.phi)
+        Rz = np.array([[cf, -sf, 0], [sf, cf, 0], [0, 0, 1]])  # rotate by +phi about the disc axis
+        return Rz.dot(e)
+
     def ellipsoidal_radius(self, x):
         """m(x): the density is the spherical Dehnen profile evaluated at m, and the ellipsoid m
         encloses the same volume (and mass) as the sphere r = m."""
@@ -336,6 +349,7 @@ def build_schwarzschild(halo, pot_total, halo_pot=None, norb=50000, n_periods=50
               'nodes (%.3g-%.3g kpc) x %d harmonics (l <= %d)' %
               (norb, n_periods, ntraj, tgt.nr, tgt.gridr[1], tgt.gridr[-1], tgt.nY, tgt.lmax))
     D = np.zeros((norb, len(tgt))); K = np.zeros((norb, tgt.nr)); S = np.zeros((norb, tgt.nr))
+    Lmean = np.zeros((norb, 3))  # time-averaged angular momentum of each orbit (for --halo-spin)
     for s in range(0, norb, chunk):
         e = min(s + chunk, norb)
         _, traj = agama.orbit(potential=pot_total, ic=ic[s:e], time=T[s:e], trajsize=ntraj,
@@ -344,12 +358,14 @@ def build_schwarzschild(halo, pot_total, halo_pot=None, norb=50000, n_periods=50
         grp = np.repeat(np.arange(n), ntraj)
         d, k, sv = tgt.project(traj.reshape(-1, 6), grp, n)
         D[s:e], K[s:e], S[s:e] = d / ntraj, k / ntraj, sv / ntraj
+        tr = np.asarray(traj, dtype=float).reshape(n, ntraj, 6)
+        Lmean[s:e] = np.cross(tr[..., :3], tr[..., 3:]).mean(axis=1)
         if verbose and (s // chunk) % 5 == 4:
             print('    integrated %d / %d orbits (%.0f s)' % (e, norb, time.time() - t0), flush=True)
     if verbose:
         print('    orbit library done in %.0f s' % (time.time() - t0))
 
-    lib = dict(ic=ic, inttime=T, prior_halo=prior.astype(float), gridr=tgt.gridr, target=tgt, D=D, K=K, S=S,
+    lib = dict(ic=ic, inttime=T, prior_halo=prior.astype(float), gridr=tgt.gridr, target=tgt, D=D, K=K, S=S, Lmean=Lmean,
                fit_opts=dict(tol_dens=tol_dens, tol_kin=tol_kin, reg=reg, kinematic=kinematic, beta=beta))
     w, w0, rhs, rep = reweight(lib, halo.density_obj if target_density is None else target_density, prior_factor, verbose=verbose)
     lib.update(weights=w, prior=w0, rhs=rhs, **rep)
@@ -400,9 +416,58 @@ def fit_report(lib, beta=0.0, verbose=True):
     return dict(err_dens=err, beta=beta_fit)
 
 
-def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True):
+def spin_flip(lib, axis, frac, rng, verbose=True):
+    """Choose orbits to time-reverse so that the halo streams about `axis`: each orbit whose
+    time-averaged L.axis < 0 is reversed with probability frac (frac < 0: those with L.axis > 0,
+    i.e. spin about -axis). A reversed orbit visits the same positions with the same time-averaged
+    density, so the model stays in equilibrium exactly (flipping individual particles would not:
+    in a triaxial potential L.axis is not conserved along box orbits). Only orbits that circulate
+    about `axis` (tubes) carry net L.axis, which limits the attainable spin.
+    Returns a boolean mask over the library's orbits."""
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    Ln = lib['Lmean'].dot(axis)
+    cand = Ln < 0 if frac >= 0 else Ln > 0
+    flip = cand & (rng.random(len(Ln)) < abs(frac))
+    if verbose:
+        w = lib['weights']
+        j_now = np.sum(w * np.where(flip, -Ln, Ln)) / w.sum()
+        j_max = np.sum(w * np.abs(Ln)) / w.sum() * np.sign(frac or 1)
+        print('  halo spin: reversed %d of %d orbits (%.1f%% of the mass); mean specific angular momentum '
+              'along the spin axis j_n = %.1f kpc km/s (%.0f%% of the maximum %.1f at |--halo-spin| = 1)' %
+              (flip.sum(), len(flip), 100 * w[flip].sum() / w.sum(), j_now, 100 * j_now / j_max if j_max else 0, j_max))
+    return flip
+
+
+def spin_parameter(xv, mass, axis, radii=(10., 20., 50., 100.), H=0.07, verbose=True):
+    """Bullock et al. (2001) spin lambda' = J / (sqrt(2) M V R) within r200 (mean density 200 rho_crit,
+    H in km/s/kpc), for the component of J along `axis` and for |J|, plus j_n(<r) = J.axis / M at `radii`."""
+    G = 4.30091727067736e-06
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    r = np.linalg.norm(xv[:, :3], axis=1)
+    o = np.argsort(r)
+    r, x, m = r[o], xv[o], mass[o]
+    J = np.cumsum(np.cross(x[:, :3], x[:, 3:]) * m[:, None], axis=0)
+    M = np.cumsum(m)
+    rho_c = 3 * H ** 2 / (8 * np.pi * G)
+    i = max(np.searchsorted(-(M / (4. / 3 * np.pi * r ** 3)), -200 * rho_c) - 1, 0)
+    R, Mi = r[i], M[i]
+    V = np.sqrt(G * Mi / R)
+    lam_n = J[i].dot(axis) / (np.sqrt(2) * Mi * V * R)
+    lam = np.linalg.norm(J[i]) / (np.sqrt(2) * Mi * V * R)
+    jn = [J[max(np.searchsorted(r, rr) - 1, 0)].dot(axis) / M[max(np.searchsorted(r, rr) - 1, 0)] for rr in radii]
+    if verbose:
+        ang = np.degrees(np.arccos(np.clip(J[i].dot(axis) / np.linalg.norm(J[i]), -1, 1)))
+        print('    spin within r200 = %.0f kpc: lambda\'(along axis) = %.4f, lambda\'(|J|) = %.4f, angle(J, axis) = %.1f deg; '
+              'j_n(<r) at r = %s kpc: %s kpc km/s' % (R, lam_n, lam, ang, np.array2string(np.array(radii), precision=0),
+                                                    np.array2string(np.array(jn), precision=1)))
+    return dict(r200=R, lam_n=lam_n, lam=lam, jn=np.array(jn))
+
+
+def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True, flip=None):
     """2 * (nbody // 2) equal-mass particles: nbody/2 drawn from the orbit library at evenly
-    spaced times along each orbit, plus their point-mirrored copies."""
+    spaced times along each orbit, plus their point-mirrored copies. flip: boolean mask of orbits
+    whose velocities are reversed (spin_flip); mirroring (x, v) -> (-x, -v) keeps L, so the
+    mirrored copies spin the same way."""
     nhalf = nbody // 2
     cnt = systematic_counts(lib['weights'], nhalf, rng)
     use = np.where(cnt > 0)[0]
@@ -412,7 +477,11 @@ def sample_orbits(lib, pot_total, nbody, rng, chunk=20000, verbose=True):
         # trajsize = n + 1 stores t = 0, T/n, ..., T; dropping t = 0 leaves n evenly spaced times
         _, traj = agama.orbit(potential=pot_total, ic=lib['ic'][idx], time=lib['inttime'][idx],
                               trajsize=cnt[idx] + 1, dtype='float64', separateTime=True, verbose=False)
-        out.extend(t[1:] for t in traj)
+        for i, t in zip(idx, traj):
+            t = np.array(t[1:])
+            if flip is not None and flip[i]:
+                t[:, 3:] *= -1
+            out.append(t)
     xv = np.concatenate(out)
     if verbose:
         print('  halo: %d particles from %d orbits (max %d per orbit), + mirror' %
@@ -490,7 +559,8 @@ def forcing_profile(pot_total, radii, nphi=72):
 
 
 def check_equilibrium(pot_total, xv, mass, radii_shape=(5., 10., 20., 40.), radii_mass=(1., 2., 5., 10., 20., 50.),
-                      times_gyr=(0., 0.5, 1., 2.), nsub=200000, rng=None, target=None, verbose=True):
+                      times_gyr=(0., 0.5, 1., 2.), nsub=200000, rng=None, target=None, verbose=True,
+                      spin_axis=None):
     """Integrate a (mirrored) subsample of halo particles in the fixed total potential and
     report M(<r) and the inner shape / tilt at several times. In equilibrium these stay constant
     up to particle noise."""
@@ -515,6 +585,9 @@ def check_equilibrium(pot_total, xv, mass, radii_shape=(5., 10., 20., 40.), radi
         r = np.sqrt(np.sum(p ** 2, axis=1))
         res['mass'].append([m[r < R].sum() for R in radii_mass])
         res['shape'].append(shape_table(p, m, radii_shape))
+        if spin_axis is not None:  # j_n(<r) = J.axis / M within r
+            Ln = np.cross(p, traj[:, j, 3:]).dot(np.asarray(spin_axis) / np.linalg.norm(spin_axis))
+            res.setdefault('jn', []).append([np.sum((m * Ln)[r < R]) / m[r < R].sum() for R in radii_mass])
     res['mass'] = np.array(res['mass']); res['shape'] = np.array(res['shape'])
     if verbose:
         print('  halo equilibrium check: %d particles integrated for %.3g Gyr in the fixed potential (%.0f s)' %
@@ -522,6 +595,10 @@ def check_equilibrium(pot_total, xv, mass, radii_shape=(5., 10., 20., 40.), radi
         print('    M(<r) / M(<r, t=0) at r = %s kpc' % (np.array2string(np.array(radii_mass), precision=3)))
         for i, t in enumerate(times_gyr):
             print('      t = %4.2f Gyr: %s' % (t, np.array2string(res['mass'][i] / res['mass'][0], precision=4)))
+        if spin_axis is not None:
+            print('    spin j_n(<r) = J.axis / M [kpc km/s] at r = %s kpc' % np.array2string(np.array(radii_mass), precision=3))
+            for i, t in enumerate(times_gyr):
+                print('      t = %4.2f Gyr: %s' % (t, np.array2string(np.array(res['jn'][i]), precision=1)))
         print('    shape within ellipsoidal radius R: b/a, c/a, major-axis elevation above the disc plane [deg],'
               ' minor-axis angle to the disc normal [deg]')
         if target is not None:
